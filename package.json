@@ -1,0 +1,15 @@
+{
+  "name": "@vaporwavie/doods",
+  "version": "0.1.0",
+  "description": "Two reviewers fact-check Pi's draft answer before you see it.",
+  "license": "MIT",
+  "keywords": ["pi-package"],
+  "files": ["pi/extensions/doods.ts"],
+  "pi": { "extensions": ["./pi/extensions/doods.ts"] },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "scripts": { "test": "bash tests/doods.test.sh" }
+}
