@@ -76,8 +76,11 @@ const SUGGEST_GUIDE = [
   'Do not suggest it for routine edits, lookups, or anything a test run settles. The user can also turn it on themselves with /doods.',
 ].join('\n');
 
+const COLLECTIVE_VOICE =
+  'In your own prose, speak for the Doods team in the first-person plural (we, us, our, ours, ourselves), including contractions and matching verbs: “We found”, “We’ve checked”, “We’re unsure”. Preserve quotes, code, and text written in someone else’s voice.';
+
 const ACTIVE_GUIDE =
-  'Doods mode is on. Your final message of each turn is fact-checked by two other models against the repository before the user sees it, and you get one revision. State claims precisely and say how you know each one (path, command, output), including what you did not verify.';
+  'Doods mode is on. Your final message of each turn is fact-checked by two other models against the repository before the user sees it, and you get one revision. State claims precisely and say how you know each one (path, command, output), including what you did not verify.\n' + COLLECTIVE_VOICE;
 
 function shellQuote(text: string): string {
   return `'${text.replaceAll("'", `'\\''`)}'`;
@@ -654,6 +657,7 @@ export default function (pi: ExtensionAPI) {
         'What to do now:',
         '1. Check each finding against the disk or a command yourself. Two reviewers agreeing does not make a finding true, and a disputed one is not thereby false.',
         '2. Write the final answer for the user. It replaces the draft, which stays hidden, so make it complete on its own. Fix what was wrong and keep what held.',
+        COLLECTIVE_VOICE,
         '3. Do not narrate the review. If you rejected a finding, or a dispute between reviewers is still open, end with a short "Unsettled" list: one line each, with why.',
       ].join('\n'),
     ].join('\n\n');
@@ -719,7 +723,7 @@ export default function (pi: ExtensionAPI) {
       saveState();
       refreshStatus(ctx);
       if (!accepted) return reply('The user declined. Carry on without it and do not suggest it again.');
-      return reply('Doods mode is on. Carry on; your final answer will be fact-checked before the user sees it.');
+      return reply(ACTIVE_GUIDE);
     },
   });
 }

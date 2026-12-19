@@ -61,6 +61,7 @@ export default function (pi: ExtensionAPI) {
 			round2: all.includes("ROUND 2"),
 			ledger: all.includes("[doods review"),
 			suggestGuide: all.includes("Doods mode exists and is currently off"),
+			collective: all.includes("first-person plural"),
 			activeGuide: all.includes("Doods mode is on. Your final message"),
 		}) + "\n");
 		const toolResults = context.messages.filter((m: any) => m.role === "toolResult");
@@ -129,9 +130,12 @@ check "1 off: one primary request" "$(calls primary)" 1
 check "1 off: no reviewer runs" "$(calls dood-a)$(calls dood-b)$(calls gate)" 000
 check "13 off: primary told the mode exists" "$(jq -c 'select(.model == "primary") | .suggestGuide' "$FAUX_LOG")" true
 
+check "off: no collective voice instruction" "$(jq 'select(.model == "primary") | .collective' "$FAUX_LOG")" false
+
 run gate-skip skip "/doods on" "thanks"
 check "2 gate skip: draft delivered" "$out" "DRAFT the server listens on port 9090"
 check "2 gate skip: no reviewer runs" "$(calls dood-a)$(calls dood-b)" 00
+check "on: collective voice before review" "$(jq 'select(.model == "primary") | .collective' "$FAUX_LOG")" true
 check "2 gate skip: no stamp" "$(stamp)" none
 
 run issues issues "/doods on" "is the port right?"
@@ -141,6 +145,7 @@ check "3 issues: blind round then cross round, per reviewer" "$(jq -c 'select(.m
 check "4 no loop: two primary requests" "$(calls primary)" 2
 check "4 no loop: one gate request" "$(calls gate)" 1
 ledger=$(jq -rs 'map(select(.type == "custom_message" and .customType == "doods-ledger")) | last | .content' <<<"$sess")
+has "revision repeats collective voice instruction" "$ledger" 'first-person plural'
 has "3 ledger carries A's finding with B's stance" "$ledger" 'A1 \(blocker, from DoodA\)'
 has "3 ledger carries B agreeing" "$ledger" 'DoodB: agree'
 has "3 ledger carries A disputing B" "$ledger" 'DoodA: dispute'
