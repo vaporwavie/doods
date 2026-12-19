@@ -14,6 +14,12 @@ Pi drafts an answer
 
 Use it for a diagnosis or migration plan where a wrong claim costs more than a few minutes of review. It can miss mistakes.
 
+## Why doods doesn't vote
+
+In [Talk Isn't Always Cheap: Understanding Failure Modes in Multi-Agent Debate](https://arxiv.org/abs/2509.05396), Wynn et al. (2025) found that agents sometimes switched from correct answers to incorrect ones during debate.
+
+To guard against that, doods has two reviewers record their findings independently before either sees the other's work. They get one round to challenge each other's findings. Then Pi is instructed to check each remaining finding against files or command output, even if both reviewers agree, and report unresolved disputes under `Unsettled`.
+
 ## Install
 
 Use Pi 1.10.0 (the tested version). Install globally so child Pi processes load the extension too, then restart Pi.
