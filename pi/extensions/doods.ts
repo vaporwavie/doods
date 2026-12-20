@@ -1,14 +1,16 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import {
   createBashToolDefinition,
   getAgentDir,
   type ExtensionAPI,
   type ExtensionContext,
+  type Theme,
 } from '@earendil-works/pi-coding-agent';
-import { matchesKey, Text } from '@earendil-works/pi-tui';
+import { matchesKey, Text, truncateToWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui';
 import { Type } from 'typebox';
 
 interface Seat {
@@ -54,6 +56,36 @@ interface Stamp {
   hidden: boolean;
   ledger?: string;
 }
+
+interface ToolActivity {
+  id: string;
+  name: string;
+  detail: string;
+  status: 'running' | 'done' | 'error';
+}
+
+interface DetailLine {
+  tag?: string;
+  tagColor?: 'error' | 'warning' | 'muted' | 'success';
+  text: string;
+}
+
+interface DoodProgress {
+  status: 'running' | 'done' | 'error' | 'idle';
+  activity: 'starting' | 'thinking' | 'tool' | 'writing' | 'retrying' | 'done' | 'error' | 'idle';
+  retryNote?: string;
+  startedAt: number;
+  finishedSeconds?: number;
+  toolCount: number;
+  tools: ToolActivity[];
+  thinking: string;
+  text: string;
+  summary?: string;
+  details: DetailLine[];
+  error?: string;
+}
+
+const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 const DEFAULTS: Config = {
   roster: [
@@ -127,6 +159,350 @@ function duration(seconds: number): string {
   const minutes = Math.floor(seconds / 60);
   const rest = String(seconds % 60).padStart(2, '0');
   return minutes ? `${minutes}m ${rest}s` : `${seconds}s`;
+}
+
+function stripControl(text: string): string {
+  return text
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\r/g, '')
+    .replace(/\t/g, ' ')
+    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
+}
+
+function oneLine(text: string): string {
+  return stripControl(text).replace(/\s+/g, ' ').trim();
+}
+
+function shortPath(raw: unknown, cwd: string): string {
+  const value = oneLine(String(raw ?? ''));
+  if (!value) return '.';
+  if (value === cwd) return '.';
+  if (value.startsWith(`${cwd}/`)) return value.slice(cwd.length + 1);
+  const home = homedir();
+  if (value === home) return '~';
+  if (value.startsWith(`${home}/`)) return `~/${value.slice(home.length + 1)}`;
+  return value;
+}
+
+function formatToolCall(toolName: string, args: any, cwd: string): { name: string; detail: string } {
+  const name = oneLine(toolName) || 'tool';
+  switch (name) {
+    case 'read': {
+      const target = shortPath(args?.path, cwd);
+      const { offset, limit } = args ?? {};
+      const range = offset ? (limit ? `:${offset}-${Number(offset) + Number(limit) - 1}` : `:${offset}`) : '';
+      return { name, detail: `${target}${range}` };
+    }
+    case 'bash':
+      return { name, detail: oneLine(String(args?.command ?? '')) };
+    case 'grep':
+    case 'find': {
+      const pattern = oneLine(String(args?.pattern ?? ''));
+      const where = args?.path ? ` in ${shortPath(args.path, cwd)}` : '';
+      return { name, detail: `${pattern}${where}`.trim() };
+    }
+    case 'ls':
+      return { name, detail: shortPath(args?.path, cwd) };
+    default: {
+      const summary = args && typeof args === 'object' ? oneLine(JSON.stringify(args)) : '';
+      return { name, detail: summary === '{}' ? '' : summary };
+    }
+  }
+}
+
+function hasJsonStart(text: string): boolean {
+  const clean = stripControl(text);
+  if (/(?:^|\n)```(?:json)?\s*(?:\n|\{|$)/i.test(clean)) return true;
+  return clean.trimStart().startsWith('{');
+}
+
+function proseBeforeJson(text: string): string {
+  const clean = stripControl(text);
+  const fenceIndex = clean.search(/(?:^|\n)```(?:json)?\s*(?:\n|\{|$)/i);
+  const beforeFence = fenceIndex >= 0 ? clean.slice(0, fenceIndex) : clean;
+  const trimmed = beforeFence.replace(/(?:^|\n)`{1,3}(?:j(?:s(?:o(?:n)?)?)?)?\s*$/i, '').trim();
+  if (!trimmed || trimmed.startsWith('{')) return '';
+  return trimmed;
+}
+
+function tailLines(text: string, width: number, maxLines: number): string[] {
+  if (!text.trim() || maxLines <= 0 || width <= 0) return [];
+  const paragraphs = stripControl(text)
+    .split('\n')
+    .map(line => line.replace(/\s+/g, ' ').trim())
+    .filter(line => line && !/^[-=*_`#]{2,}$/.test(line));
+  if (!paragraphs.length) return [];
+  const recent = paragraphs.slice(-Math.max(maxLines * 3, 6));
+  const wrapped: string[] = [];
+  for (const paragraph of recent) wrapped.push(...wrapTextWithAnsi(paragraph, width));
+  return wrapped.slice(-maxLines);
+}
+
+function severityColor(severity: string): 'error' | 'warning' | 'muted' {
+  const level = severity.toLowerCase();
+  if (level === 'blocker') return 'error';
+  if (level === 'major') return 'warning';
+  return 'muted';
+}
+
+function stanceColor(stance: string): 'success' | 'error' | 'warning' | 'muted' {
+  const value = stance.toLowerCase();
+  if (value === 'agree') return 'success';
+  if (value === 'dispute') return 'error';
+  if (value === 'unsure') return 'warning';
+  return 'muted';
+}
+
+function capDetails(items: DetailLine[], noun: string): DetailLine[] {
+  if (items.length <= 3) return items;
+  return [...items.slice(0, 2), { text: `+${items.length - 2} more ${noun}` }];
+}
+
+function parseRound1Findings(text: string, owner: number): Finding[] {
+  const parsed = lastJson(text);
+  const letter = String.fromCharCode(65 + owner);
+  if (!parsed || !Array.isArray(parsed.findings)) {
+    return [{
+      id: `${letter}1`,
+      owner,
+      claim: '(reviewer reply had no structured findings)',
+      problem: clip(text, 4000),
+      evidence: '(see above)',
+      severity: 'major',
+    }];
+  }
+  return parsed.findings.map((raw: any, position: number) => {
+    const { claim = '', problem = '', evidence = '', severity = 'major' } = raw ?? {};
+    return {
+      id: `${letter}${position + 1}`,
+      owner,
+      claim: String(claim),
+      problem: String(problem),
+      evidence: String(evidence),
+      severity: String(severity),
+    };
+  });
+}
+
+function round1SummaryAndDetails(findings: Finding[]): { summary: string; details: DetailLine[] } {
+  if (!findings.length) return { summary: 'clean', details: [] };
+  const summary = `${findings.length} finding${findings.length === 1 ? '' : 's'}`;
+  const details = capDetails(
+    findings.map(finding => {
+      const problem = oneLine(finding.problem);
+      const evidence = finding.evidence && finding.evidence !== '(see above)' ? oneLine(finding.evidence) : '';
+      return {
+        tag: oneLine(finding.severity) || 'finding',
+        tagColor: severityColor(finding.severity),
+        text: evidence ? `${problem} (${evidence})` : problem,
+      };
+    }),
+    'findings',
+  );
+  return { summary, details };
+}
+
+function round2SummaryAndDetails(positions: { id: string; stance: string; evidence: string }[], withdrawn: string[]): { summary: string; details: DetailLine[] } {
+  const counts = new Map<string, number>();
+  const items: DetailLine[] = [];
+  for (const { id, stance, evidence } of positions) {
+    const key = oneLine(stance).toLowerCase() || 'unsure';
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    items.push({ tag: `${key} ${id}`, tagColor: stanceColor(key), text: oneLine(evidence) });
+  }
+  for (const id of withdrawn) {
+    items.push({ tag: `withdrew ${id}`, tagColor: 'muted', text: '' });
+  }
+  const parts: string[] = [];
+  const agreed = counts.get('agree') ?? 0;
+  const disputed = counts.get('dispute') ?? 0;
+  const unsure = counts.get('unsure') ?? 0;
+  if (agreed) parts.push(`${agreed} agreed`);
+  if (disputed) parts.push(`${disputed} disputed`);
+  if (unsure) parts.push(`${unsure} unsure`);
+  if (withdrawn.length) parts.push(`${withdrawn.length} withdrawn`);
+  return { summary: parts.join(', ') || 'done', details: capDetails(items, 'responses') };
+}
+
+function createProgress(startedAt: number): DoodProgress {
+  return {
+    status: 'running',
+    activity: 'starting',
+    startedAt,
+    toolCount: 0,
+    tools: [],
+    thinking: '',
+    text: '',
+    details: [],
+  };
+}
+
+function applyDoodEvent(state: DoodProgress, event: any, cwd: string): boolean {
+  if (event.type === 'message_start' && event.message?.role === 'assistant') {
+    state.thinking = '';
+    state.text = '';
+    return false;
+  }
+  if (event.type === 'message_update') {
+    const update = event.assistantMessageEvent;
+    if (!update) return false;
+    switch (update.type) {
+      case 'thinking_start':
+        state.activity = 'thinking';
+        state.thinking = '';
+        return true;
+      case 'thinking_delta':
+        state.activity = 'thinking';
+        state.thinking = (state.thinking + String(update.delta ?? '')).slice(-2000);
+        return false;
+      case 'thinking_end':
+        if (typeof update.content === 'string') state.thinking = update.content.slice(-2000);
+        return true;
+      case 'text_start':
+        state.activity = 'writing';
+        state.text = '';
+        return true;
+      case 'text_delta':
+        state.activity = 'writing';
+        if (state.text.length < 12_000) state.text += String(update.delta ?? '');
+        return false;
+      case 'text_end':
+        if (typeof update.content === 'string') state.text = update.content.slice(0, 12_000);
+        return true;
+      case 'toolcall_start':
+        state.activity = 'tool';
+        return true;
+      default:
+        return false;
+    }
+  }
+  if (event.type === 'tool_execution_start') {
+    state.activity = 'tool';
+    state.toolCount += 1;
+    const { name, detail } = formatToolCall(String(event.toolName ?? 'tool'), event.args, cwd);
+    state.tools.push({ id: String(event.toolCallId ?? state.toolCount), name, detail, status: 'running' });
+    if (state.tools.length > 8) state.tools.shift();
+    return true;
+  }
+  if (event.type === 'tool_execution_end') {
+    const targetId = String(event.toolCallId ?? '');
+    const entry = state.tools.find(tool => tool.id === targetId)
+      ?? [...state.tools].reverse().find(tool => tool.status === 'running');
+    if (entry) entry.status = event.isError ? 'error' : 'done';
+    return true;
+  }
+  if (event.type === 'auto_retry_start') {
+    state.activity = 'retrying';
+    const note = event.errorMessage ? `: ${oneLine(String(event.errorMessage))}` : '';
+    state.retryNote = `retry ${event.attempt ?? 1}/${event.maxAttempts ?? '?'}${note}`;
+    return true;
+  }
+  if (event.type === 'auto_retry_end') {
+    state.retryNote = undefined;
+    return true;
+  }
+  return false;
+}
+
+function renderProgressLines(
+  theme: Theme,
+  width: number,
+  round: number,
+  startedAt: number,
+  frame: number,
+  doods: Seat[],
+  progress: DoodProgress[],
+  padLeft: boolean,
+): string[] {
+  const indent = padLeft ? ' ' : '';
+  const innerWidth = Math.max(16, width - (padLeft ? 3 : 2));
+  const elapsed = duration(Math.round((Date.now() - startedAt) / 1000));
+  const roundLabel = round === 2 ? 'round 2/2 · cross-examining' : 'round 1/2';
+  const lines = [truncateToWidth(`${indent}${theme.fg('dim', `doods · ${roundLabel} · ${elapsed} · esc skips`)}`, width)];
+  const rail = `${indent}${theme.fg('borderMuted', '│')} `;
+
+  doods.forEach((seat, index) => {
+    const state = progress[index];
+    const icon = state.status === 'running'
+      ? theme.fg('accent', SPINNER[frame % SPINNER.length])
+      : state.status === 'done'
+        ? theme.fg('success', '✓')
+        : state.status === 'error'
+          ? theme.fg('error', '✗')
+          : theme.fg('dim', '·');
+
+    const meta: string[] = [];
+    if (state.status === 'running') {
+      if (state.toolCount > 0) meta.push(theme.fg('muted', `${state.toolCount} tool${state.toolCount === 1 ? '' : 's'}`));
+      const activeTool = [...state.tools].reverse().find(tool => tool.status === 'running');
+      if (state.activity === 'retrying') meta.push(theme.fg('warning', state.retryNote ?? 'retrying'));
+      else if (state.activity === 'starting') meta.push(theme.fg('dim', 'starting'));
+      else if (state.activity === 'thinking') meta.push(theme.fg('thinkingText', 'thinking'));
+      else if (state.activity === 'tool') meta.push(theme.fg('muted', activeTool ? `running ${activeTool.name}` : 'preparing tool'));
+      else if (state.activity === 'writing') {
+        const inJson = hasJsonStart(state.text);
+        meta.push(theme.fg('muted', inJson ? (round === 1 ? 'writing findings' : 'writing positions') : 'writing'));
+      }
+    } else if (state.status === 'done') {
+      const summary = state.summary ?? 'done';
+      meta.push(theme.fg(summary === 'clean' ? 'success' : 'muted', summary));
+      if (state.finishedSeconds !== undefined) meta.push(theme.fg('dim', duration(state.finishedSeconds)));
+    } else if (state.status === 'idle') {
+      meta.push(theme.fg('dim', state.summary ?? 'waiting on peer'));
+    } else {
+      meta.push(theme.fg('error', state.error ?? 'failed'));
+    }
+
+    const suffix = meta.length ? `${theme.fg('dim', ' · ')}${meta.join(theme.fg('dim', ' · '))}` : '';
+    lines.push(truncateToWidth(`${indent}${icon} ${theme.fg('text', seat.label)} ${theme.fg('muted', seat.effort)}${suffix}`, width));
+
+    if (state.status === 'running') {
+      const runningTools = state.tools.filter(tool => tool.status === 'running');
+      const finishedTools = state.tools.filter(tool => tool.status !== 'running');
+      const activeTool = runningTools[runningTools.length - 1];
+      const lastFinished = finishedTools[finishedTools.length - 1];
+
+      const shownTools: ToolActivity[] = [];
+      if (activeTool) {
+        if (lastFinished) shownTools.push(lastFinished);
+        shownTools.push(activeTool);
+      } else if (lastFinished) {
+        shownTools.push(lastFinished);
+      }
+
+      const prose = proseBeforeJson(state.text);
+      const streamSource = prose || state.thinking;
+      const streamColor = prose ? 'text' : 'thinkingText';
+      const streamLines = tailLines(streamSource, innerWidth, Math.max(0, 3 - shownTools.length));
+
+      for (const tool of shownTools) {
+        const glyph = tool.status === 'running'
+          ? theme.fg('accent', '…')
+          : tool.status === 'error'
+            ? theme.fg('error', '✗')
+            : theme.fg('dim', '✓');
+        const detail = tool.detail ? ` ${theme.fg('muted', tool.detail)}` : '';
+        lines.push(truncateToWidth(`${rail}${glyph} ${theme.fg('toolTitle', tool.name)}${detail}`, width));
+      }
+      for (const line of streamLines) {
+        lines.push(truncateToWidth(`${rail}${theme.fg(streamColor, line)}`, width));
+      }
+      return;
+    }
+
+    if (state.status === 'done' || state.status === 'idle') {
+      const tagWidth = Math.max(0, ...state.details.map(detail => detail.tag?.length ?? 0));
+      for (const detail of state.details) {
+        const content = detail.tag
+          ? `${theme.fg(detail.tagColor ?? 'muted', detail.tag.padEnd(tagWidth))}${detail.text ? `  ${theme.fg('muted', detail.text)}` : ''}`
+          : theme.fg('dim', detail.text);
+        lines.push(truncateToWidth(`${rail}${content}`, width));
+      }
+    }
+  });
+
+  return lines;
 }
 
 function loadConfig(): Config {
@@ -255,9 +631,9 @@ export default function (pi: ExtensionAPI) {
 
   function runDood(options: {
     seat: Seat; dir: string; promptFile: string; ask: string; resume: boolean; cwd: string;
-    env: NodeJS.ProcessEnv; signal: AbortSignal;
+    env: NodeJS.ProcessEnv; signal: AbortSignal; onEvent?: (event: any) => void;
   }): Promise<Run> {
-    const { seat, dir, promptFile, ask, resume, cwd, env, signal } = options;
+    const { seat, dir, promptFile, ask, resume, cwd, env, signal, onEvent } = options;
     const tools = canSandbox() ? 'read,bash,grep,find,ls' : 'read,grep,find,ls';
     const args = [
       '--mode', 'json', '-p', '--session-dir', dir, ...(resume ? ['--continue'] : []),
@@ -276,6 +652,7 @@ export default function (pi: ExtensionAPI) {
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: true,
       });
+      const decoder = new StringDecoder('utf8');
       let buffer = '';
       let stderr = '';
       let last: any;
@@ -302,10 +679,12 @@ export default function (pi: ExtensionAPI) {
         if (used) pi.appendUsage({ kind: 'subagent', provider: seat.model.slice(0, slash), model: seat.model.slice(slash + 1), usage, note: 'doods' });
         resolve(run);
       };
-      const readLine = (line: string) => {
+      const readLine = (raw: string) => {
+        const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
         if (!line.trim()) return;
         let event: any;
         try { event = JSON.parse(line); } catch { return; }
+        onEvent?.(event);
         if (event.type !== 'message_end' || event.message?.role !== 'assistant') return;
         last = event.message;
         const { usage: spent } = last;
@@ -316,14 +695,14 @@ export default function (pi: ExtensionAPI) {
       };
 
       proc.stdout.on('data', chunk => {
-        const lines = (buffer + chunk.toString()).split('\n');
+        const lines = (buffer + decoder.write(chunk)).split('\n');
         buffer = lines.pop() ?? '';
         for (const line of lines) readLine(line);
       });
       proc.stderr.on('data', chunk => { stderr += chunk.toString(); });
       proc.on('error', error => finish({ ok: false, text: '', error: `could not start pi: ${error.message}` }));
       proc.on('close', code => {
-        readLine(buffer);
+        readLine(buffer + decoder.end());
         const text = textOf(last);
         if (reason) return finish({ ok: false, text, error: reason });
         if (last?.stopReason === 'error' || last?.stopReason === 'aborted') {
@@ -434,16 +813,54 @@ export default function (pi: ExtensionAPI) {
     ].join('\n'));
     const env = { ...process.env, DOODS_CHILD: '1', DOODS_SANDBOX_PROFILE: profile, DOODS_SCRATCH: scratch };
     const startedAt = Date.now();
-    const marks = doods.map(() => '…');
+    const progress = doods.map(() => createProgress(startedAt));
     let round = 1;
+    let frame = 0;
+    let dirty = false;
+    let requestRender = () => {};
+
+    const drawRpc = () => {
+      if (!ctx.hasUI || ctx.mode === 'tui') return;
+      const lines = renderProgressLines(ctx.ui.theme, 120, round, startedAt, frame, doods, progress, false);
+      ctx.ui.setWidget('doods', lines);
+    };
 
     const draw = () => {
       if (!ctx.hasUI) return;
-      const seats = doods.map((seat, index) => `${seat.label} ${seat.effort} ${marks[index]}`).join(' · ');
-      const elapsed = duration(Math.round((Date.now() - startedAt) / 1000));
-      ctx.ui.setWidget('doods', [ctx.ui.theme.fg('dim', `doods · round ${round}/2 · ${seats} · ${elapsed} · esc skips`)]);
+      dirty = false;
+      if (ctx.mode === 'tui') requestRender();
+      else drawRpc();
     };
-    const ticker = setInterval(draw, 1000);
+
+    if (ctx.mode === 'tui') {
+      ctx.ui.setWidget('doods', (tui, theme) => {
+        requestRender = () => tui.requestRender();
+        return {
+          render(width: number) {
+            return renderProgressLines(theme, width, round, startedAt, frame, doods, progress, true);
+          },
+          invalidate() {},
+        };
+      });
+    } else if (ctx.hasUI) {
+      drawRpc();
+    }
+
+    let lastSecond = 0;
+    const ticker = setInterval(() => {
+      const anyRunning = progress.some(state => state.status === 'running');
+      const elapsedSeconds = Math.round((Date.now() - startedAt) / 1000);
+      if (anyRunning) frame = (frame + 1) % SPINNER.length;
+      if (ctx.mode === 'tui') {
+        if (dirty || anyRunning || elapsedSeconds !== lastSecond) {
+          lastSecond = elapsedSeconds;
+          draw();
+        }
+      } else if (dirty || elapsedSeconds !== lastSecond) {
+        lastSecond = elapsedSeconds;
+        draw();
+      }
+    }, ctx.mode === 'tui' ? 120 : 1000);
     ticker.unref();
     draw();
 
@@ -452,43 +869,74 @@ export default function (pi: ExtensionAPI) {
       mkdirSync(dir, { recursive: true });
       const promptFile = join(root, `dood-${index}-round-${round}.md`);
       writeFileSync(promptFile, promptText);
-      marks[index] = '…';
-      const run = await runDood({ seat: doods[index], dir, promptFile, ask, resume, cwd: ctx.cwd, env, signal });
-      marks[index] = run.ok ? '✓' : '✗';
+      const seatStartedAt = Date.now();
+      progress[index] = createProgress(seatStartedAt);
+      draw();
+      const run = await runDood({
+        seat: doods[index],
+        dir,
+        promptFile,
+        ask,
+        resume,
+        cwd: ctx.cwd,
+        env,
+        signal,
+        onEvent: event => {
+          const milestone = applyDoodEvent(progress[index], event, ctx.cwd);
+          if (milestone) draw();
+          else dirty = true;
+        },
+      });
+      progress[index].finishedSeconds = Math.round((Date.now() - seatStartedAt) / 1000);
+      if (!run.ok) {
+        progress[index].status = 'error';
+        progress[index].activity = 'error';
+        progress[index].error = oneLine(run.error || 'failed');
+        progress[index].details = [];
+      }
       draw();
       return run;
     };
 
     try {
-      const first = await Promise.all(doods.map((seat, index) => {
+      const round1Findings: Finding[][] = doods.map(() => []);
+      const first = await Promise.all(doods.map(async (seat, index) => {
         if (!findModel(ctx, seat.model)) {
-          marks[index] = '✗';
+          progress[index].status = 'error';
+          progress[index].activity = 'error';
+          progress[index].error = `${seat.model} is not available`;
+          draw();
           return { ok: false, text: '', error: `${seat.model} is not available` } satisfies Run;
         }
-        return launch(index, briefs[index], 'Fact-check the draft in the attached brief.', false);
+        const run = await launch(index, briefs[index], 'Fact-check the draft in the attached brief.', false);
+        if (run.ok) {
+          const parsed = parseRound1Findings(run.text, index);
+          round1Findings[index] = parsed;
+          const { summary, details } = round1SummaryAndDetails(parsed);
+          progress[index].status = 'done';
+          progress[index].activity = 'done';
+          progress[index].summary = summary;
+          progress[index].details = details;
+          draw();
+        }
+        return run;
       }));
 
-      const findings: Finding[] = [];
-      first.forEach((run, owner) => {
-        if (!run.ok) return;
-        const parsed = lastJson(run.text);
-        const letter = String.fromCharCode(65 + owner);
-        if (!parsed || !Array.isArray(parsed.findings)) {
-          findings.push({ id: `${letter}1`, owner, claim: '(reviewer reply had no structured findings)', problem: clip(run.text, 4000), evidence: '(see above)', severity: 'major' });
-          return;
-        }
-        parsed.findings.forEach((raw: any, position: number) => {
-          const { claim = '', problem = '', evidence = '', severity = 'major' } = raw ?? {};
-          findings.push({ id: `${letter}${position + 1}`, owner, claim: String(claim), problem: String(problem), evidence: String(evidence), severity: String(severity) });
-        });
-      });
-
+      const findings = round1Findings.flat();
       const alive = first.filter(run => run.ok).length;
       if (alive === 2 && findings.length && !signal.aborted) {
         round = 2;
+        draw();
         await Promise.all(doods.map(async (seat, index) => {
           const theirs = findings.filter(finding => finding.owner !== index);
-          if (!theirs.length) return;
+          if (!theirs.length) {
+            const prev = progress[index].summary;
+            progress[index].status = 'idle';
+            progress[index].activity = 'idle';
+            progress[index].summary = prev ? `${prev} · waiting on peer` : 'waiting on peer';
+            draw();
+            return;
+          }
           const mine = findings.filter(finding => finding.owner === index);
           const prompt = [
             '# ROUND 2',
@@ -500,17 +948,29 @@ export default function (pi: ExtensionAPI) {
             '```json\n{"positions":[{"id":"B1","stance":"agree | dispute | unsure","evidence":"what you observed"}],"withdrawn":["A2"]}\n```',
           ].join('\n\n');
           const run = await launch(index, prompt, `Round 2: respond to ${seat.label === doods[0].label ? doods[1].label : doods[0].label}'s findings in the attached file.`, true);
-          const parsed = run.ok ? lastJson(run.text) : undefined;
+          if (!run.ok) return;
+          const parsed = lastJson(run.text);
+          const appliedPositions: { id: string; stance: string; evidence: string }[] = [];
+          const appliedWithdrawals: string[] = [];
           for (const position of Array.isArray(parsed?.positions) ? parsed.positions : []) {
             const target = theirs.find(finding => finding.id === position?.id);
             if (!target) continue;
             target.stance = String(position.stance ?? 'unsure');
             target.rebuttal = String(position.evidence ?? '');
+            appliedPositions.push({ id: target.id, stance: target.stance, evidence: target.rebuttal });
           }
           for (const id of Array.isArray(parsed?.withdrawn) ? parsed.withdrawn : []) {
             const own = mine.find(finding => finding.id === id);
-            if (own) own.withdrawn = true;
+            if (!own) continue;
+            own.withdrawn = true;
+            appliedWithdrawals.push(own.id);
           }
+          const { summary, details } = round2SummaryAndDetails(appliedPositions, appliedWithdrawals);
+          progress[index].status = 'done';
+          progress[index].activity = 'done';
+          progress[index].summary = summary;
+          progress[index].details = details;
+          draw();
         }));
       }
       return { first, findings, seconds: Math.round((Date.now() - startedAt) / 1000) };

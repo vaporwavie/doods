@@ -19,6 +19,7 @@
 # 17. interactive: draft with findings           -> the draft never appears on screen, the revision and the stamp do
 # 18. interactive: esc during the review         -> reviewers stop, the draft appears, stamp says skipped
 # 19. interactive: one reviewer fails             -> the stamp names it and why
+# 20. interactive: live reviewer output           -> tool calls, thinking, round 1 findings, and round 2 progress appear without raw json or draft leak
 set -uo pipefail
 
 package="$(cd -- "$(dirname -- "$0")/.." && pwd -P)"
@@ -42,7 +43,7 @@ JSON
 cat > "$agent/extensions/faux.ts" <<'TS'
 import { appendFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 
 const json = (value: unknown) => "```json\n" + JSON.stringify(value) + "\n```";
 
@@ -82,6 +83,15 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (model.id === "dood-a") {
 			if (scenario === "both-fail") return fauxAssistantMessage("", { stopReason: "error", errorMessage: "a down" });
+			if (scenario === "live") {
+				if (!toolResults.length) {
+					return fauxAssistantMessage([
+						fauxThinking("Verifying config.yml port binding."),
+						fauxToolCall("bash", { command: "echo port=8080" }),
+					], { stopReason: "toolUse" });
+				}
+				return fauxAssistantMessage("Verified config.yml.\n" + json({ verdict: "issues", findings: [{ claim: "port 9090", problem: "config says 8080", evidence: "config.yml:3", severity: "blocker" }] }));
+			}
 			if (!toolResults.length) {
 				const command = 'echo x > pwned.txt 2>/dev/null; echo "project=$?"; echo y > "$TMPDIR/ok.txt"; echo "scratch=$?"';
 				return fauxAssistantMessage([fauxToolCall("bash", { command })], { stopReason: "toolUse" });
@@ -92,6 +102,13 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (scenario === "b-error" || scenario === "both-fail") return fauxAssistantMessage("", { stopReason: "error", errorMessage: "b down" });
 		if (scenario === "b-hang" || scenario === "hang") await new Promise((resolve) => setTimeout(resolve, 120_000));
+		if (scenario === "live") {
+			await new Promise((resolve) => setTimeout(resolve, 2000));
+			return fauxAssistantMessage([
+				fauxThinking("Checking server listener startup path."),
+				fauxText(json({ verdict: "issues", findings: [{ claim: "listens", problem: "no listener is started", evidence: "server.ts:10", severity: "major" }] })),
+			]);
+		}
 		if (scenario === "clean") return fauxAssistantMessage(json({ verdict: "clean", findings: [] }));
 		return fauxAssistantMessage(json({ verdict: "issues", findings: [{ claim: "listens", problem: "no listener is started", evidence: "server.ts:10", severity: "major" }] }));
 	};
@@ -228,9 +245,19 @@ if command -v tmux >/dev/null; then
   tui b-error tuipartial
   for _ in $(seq 1 300); do snap; grep -q 'answer revised' <<<"$screen" && break; sleep 0.1; done
   has "19 partial: stamp names the failed reviewer" "$screen" 'DoodB high \(failed\) · 1 finding, answer revised · .* · DoodB failed: b down'
+
+  tui live tuilive
+  frames=""
+  for _ in $(seq 1 300); do snap; grep -q 'answer revised' <<<"$screen" && grep -q 'REVISED the server' <<<"$screen" && break; sleep 0.1; done
+  has "20 live: shows reviewer thinking" "$frames" 'Verifying config\.yml port binding|Checking server listener startup'
+  has "20 live: shows reviewer tool call" "$frames" 'bash echo port=8080'
+  has "20 live: shows completed dood findings while peer runs" "$frames" 'blocker +config says 8080 \(config\.yml:3\)'
+  has "20 live: shows round 2 cross-examining" "$frames" 'doods · round 2/2 · cross-examining'
+  lacks "20 live: does not dump raw findings json" "$frames" '"verdict"'
+  lacks "20 live: draft still never on screen" "$frames" 'DRAFT'
   tmux -S "$tmp/tmux.sock" kill-server 2>/dev/null
 else
-  echo "skip 17-19: tmux not installed"
+  echo "skip 17-20: tmux not installed"
 fi
 
 echo "$n checks, $fail failed"
