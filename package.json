@@ -1,10 +1,10 @@
 {
   "name": "@vaporwavie/doods",
   "version": "0.1.0",
-  "description": "Two reviewers fact-check Pi's draft answer before you see it.",
+  "description": "Two reviewers check Pi's answers, implementation plans and delegated changes.",
   "license": "MIT",
   "keywords": ["pi-package"],
-  "files": ["pi/extensions/doods.ts", "pi/extensions/lib/sandbox.ts"],
+  "files": ["pi/extensions/doods.ts", "pi/extensions/lib/build.ts", "pi/extensions/lib/manifest.ts", "pi/extensions/lib/sandbox.ts"],
   "pi": { "extensions": ["./pi/extensions/doods.ts"] },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

@@ -20,6 +20,10 @@
 # 18. interactive: esc during the review         -> reviewers stop, the draft appears, stamp says skipped
 # 19. interactive: one reviewer fails             -> the stamp names it and why
 # 20. interactive: live reviewer output           -> tool calls, thinking, round 1 findings, and round 2 progress appear without raw json or draft leak
+# 21. resolved handoff                           -> one full approval pair, bounded disjoint work, fresh inputs, checks, one combined review pair
+# 22. invalid graph, unsafe path, missing approval -> no implementation or writes
+# 23. clarification, bad edit or failed check    -> no retries or downstream work, partial progress reported
+# 24. integration or combined review fails       -> never report completion, even with a skipping answer gate
 set -uo pipefail
 
 package="$(cd -- "$(dirname -- "$0")/.." && pwd -P)"
@@ -27,9 +31,11 @@ tmp=$(cd "$(mktemp -d)" && pwd -P)
 trap 'tmux -S "$tmp/tmux.sock" kill-server 2>/dev/null; rm -rf "$tmp"' EXIT
 fail=0 n=0
 
+source_agent="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 agent="$tmp/agent"
 mkdir -p "$agent/extensions" "$tmp/proj"
 PI_CODING_AGENT_DIR="$agent" PI_OFFLINE=1 pi install "$package" || exit 1
+cp "$package/tests/handoff.ts" "$agent/handoff.ts"
 cat > "$agent/doods.json" <<'JSON'
 {
   "roster": [
@@ -39,6 +45,7 @@ cat > "$agent/doods.json" <<'JSON'
     { "label": "DuplicateLab", "model": "faux/extra", "effort": "high", "providers": ["lab-a"] },
     { "label": "DoodB", "model": "faux/dood-b", "effort": "high", "providers": ["faux", "lab-b"] }
   ],
+  "implementer": "faux/implementer",
   "gate": ["faux/gate"],
   "timeoutSeconds": 6
 }
@@ -47,13 +54,15 @@ cat > "$agent/extensions/faux.ts" <<'TS'
 import { appendFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
+import { handoff } from "../handoff";
 
 const json = (value: unknown) => "```json\n" + JSON.stringify(value) + "\n```";
 
 export default function (pi: ExtensionAPI) {
-	const ids = ["primary", "dood-a", "dood-b", "extra", "gate"];
+	const ids = ["primary", "dood-a", "dood-b", "extra", "gate", "implementer"];
 	const faux = fauxProvider({ provider: "faux", tokensPerSecond: Number(process.env.FAUX_TPS) || undefined, models: ids.map((id) => ({ id, reasoning: true })) });
 	const scenario = process.env.SCENARIO ?? "";
+	const plan = scenario.startsWith("plan-") && handoff(pi, scenario);
 	const step = async (context: any, _options: any, _state: any, model: any) => {
 		const all = JSON.stringify(context.messages);
 		const argv = process.argv.join(" ");
@@ -69,7 +78,33 @@ export default function (pi: ExtensionAPI) {
 			activeGuide: all.includes("Doods mode is on. Your final message"),
 		}) + "\n");
 		const toolResults = context.messages.filter((m: any) => m.role === "toolResult");
+		if (plan) return plan(context, model.id, toolResults);
 
+		if (scenario.startsWith('build-')) {
+			if (model.id === 'gate') return fauxAssistantMessage('SKIP');
+			if (model.id === 'primary') {
+				if (!toolResults.length) return fauxAssistantMessage([fauxToolCall('write', {path:'early.txt', content:'oops'})], {stopReason:'toolUse'});
+				if (toolResults.length === 1) return fauxAssistantMessage([fauxToolCall('doods_implement', {
+					contract:'Change the exported port from 9090 to 8080. Preserve all other bytes.',
+					files: scenario === 'build-link' ? ['link.js'] : ['port.js'],
+					check: scenario === 'build-fail' ? 'exit 7' : scenario === 'build-scratch'
+						? 'test -n "$TMPDIR" && test -n "$XDG_CACHE_HOME" && test "$TMPDIR" != "$XDG_CACHE_HOME" && echo temp > "$TMPDIR/ok" && echo cache > "$XDG_CACHE_HOME/ok" && ! touch check-leak && echo scratch="$TMPDIR" && echo cache="$XDG_CACHE_HOME"'
+						: 'grep -q 8080 port.js',
+				})], {stopReason:'toolUse'});
+				return fauxAssistantMessage(toolResults.at(-1).content[0].text);
+			}
+			if (model.id === 'implementer') {
+				if (scenario === 'build-ask') return fauxAssistantMessage(JSON.stringify({question:'Which port?'}));
+				const edits = [{path:'port.js',oldText:'9090',newText:'8080'}];
+				if (scenario === 'build-scope') edits.push({path:'oops.js',oldText:'',newText:'oops'});
+				return fauxAssistantMessage(JSON.stringify({edits}));
+			}
+			if (scenario === 'build-veto') return fauxAssistantMessage('malformed verdict');
+			if (scenario === 'build-issues' && model.id === 'dood-b') {
+				return fauxAssistantMessage(json({verdict:'issues', findings:[{claim:'port',problem:'Review required',evidence:'port.js:1',severity:'major'}]}));
+			}
+			return fauxAssistantMessage(json({verdict:'clean',findings:[]}));
+		}
 		if (model.id === "gate") {
 			if (scenario === "gate-error") return fauxAssistantMessage("", { stopReason: "error", errorMessage: "gate down" });
 			return fauxAssistantMessage(scenario === "gate-skip" ? "SKIP" : "REVIEW");
@@ -126,7 +161,14 @@ unset DOODS_CHILD PI_FAST_MODE_FORCE
 run() { # run <scenario> <session name> <pi args...>
   local scenario=$1 session=$2; shift 2
   : > "$FAUX_LOG"; rm -f "$tmp/proj/pwned.txt"
-  out=$(cd "$tmp/proj" && SCENARIO="$scenario" pi -p --no-mcp --session-dir "$tmp/s-$session" --model faux/primary "$@" 2>"$tmp/stderr.log")
+  local runner=(pi)
+  if [[ $scenario == *-nosandbox ]]; then
+    case $(uname -s) in
+      Darwin) runner=(/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny process-exec (literal "/usr/bin/sandbox-exec"))' pi) ;;
+      Linux) runner=(/usr/bin/bwrap --bind / / --dev /dev --ro-bind /usr/bin/false /usr/bin/bwrap -- pi) ;;
+    esac
+  fi
+  out=$(cd "$tmp/proj" && SCENARIO="$scenario" "${runner[@]}" -p --no-mcp --session-dir "$tmp/s-$session" --model faux/primary "$@" 2>"$tmp/stderr.log")
   sess=$(cat "$tmp/s-$session"/*.jsonl 2>/dev/null)
 }
 calls() { jq -c "select(.model == \"$1\")" "$FAUX_LOG" | wc -l | tr -d ' '; }
@@ -143,6 +185,75 @@ lacks() {
   n=$((n + 1))
   if grep -qE -- "$3" <<<"$2"; then echo "FAIL $1: found '$3'"; fail=$((fail + 1)); else echo "ok   $1"; fi
 }
+
+for caseName in ok reverse reader peer changed large duplicate missing cycle path link overlap noinput alias veto malformed truncated ambiguous offline scope ask fail stale integration objection unapproved; do
+  scenario=plan-$caseName
+  echo seed > "$tmp/proj/left.txt"
+  echo fixed > "$tmp/proj/shared.txt"
+  ln -sf shared.txt "$tmp/proj/alias.txt"
+  rm -f "$tmp/proj/"{right,other,report}.txt
+  run "$scenario" "$scenario" '/doods on' 'Implement the signed-off handoff. Keep the wire format.'
+  case "$caseName" in
+    ok)
+      check 'plan: primary receives handoff guidance' "$(jq -rs 'any(.[]; .guided)' "$FAUX_LOG")" true
+      check 'plan: both see the entire plan before any work, then the combined patch and checks once' \
+        "$(jq -rcs '[.[] | .review // .start // .verified // empty]' "$FAUX_LOG")" \
+        '["before","before","left","right","left","right","update","other","update","other","report","report","all","after","after"]'
+      check 'plan: both independent reviewers in both phases' "$(calls dood-a)/$(calls dood-b)" 2/2
+      check 'plan: sorted independent work overlaps, bounded to two' "$(jq -rs '[.[] | .inFlight // empty] | max' "$FAUX_LOG")" 2
+      check 'plan: tool-free, approved task inputs and fresh read-only dependencies' "$(jq -rs '[.[] | select(.validInput)] | length' "$FAUX_LOG")" 5
+      check 'plan: shared target serialized' "$(<"$tmp/proj/left.txt")" omega
+      has 'plan: integrated and independently approved' "$out" 'Combined review passed' ;;
+    reverse|reader)
+      check "$scenario: later task sees verified file" "$(jq -rcs '[.[] | .start // .verified // empty]' "$FAUX_LOG")" '["left","left","report","report","all"]'
+      has "$scenario: both tasks complete" "$out" 'Combined review passed' ;;
+    peer)
+      check 'plan: no writes after a concurrent clarification' "$(<"$tmp/proj/left.txt")" seed
+      check 'plan: peer clarification halts pending tasks' "$(calls implementer)" 2
+      has 'plan: peer question escalated' "$out" 'right.*Which encoding' ;;
+    changed)
+      check 'plan: recheck read-only inputs before applying a queued proposal' "$(test -e "$tmp/proj/right.txt" && echo wrote || echo blocked)" blocked
+      has 'plan: prior verified work reported' "$out" 'Completed: left.*Blocked: right, report' ;;
+    large)
+      check 'plan: more than 32 total files with one pair per stage' "$(calls implementer)/$(calls dood-a)/$(calls dood-b)" 34/2/2
+      check 'plan: both reviewers get complete large patch and check evidence' "$(jq -rcs '[.[] | .review // empty]' "$FAUX_LOG")" '["before","before","after","after"]'
+      has 'plan: large handoff succeeds' "$out" 'Combined review passed' ;;
+    duplicate|missing|cycle|path|link|overlap|noinput|alias)
+      check "$scenario: rejected before any review or implementation" "$(calls dood-a)$(calls dood-b)$(calls implementer)" 000
+      has "$scenario: blocked IDs reported" "$out" 'Completed: none.*Blocked: .*left'
+      has "$scenario: explicit validation error" "$out" 'Duplicate|Unknown dependency|[Cc]ycle|Invalid relative path|Not a canonical path|[Rr]ead-only|Ambiguous file aliases' ;;
+    veto|malformed|truncated|ambiguous|offline)
+      check "$scenario: one review per seat, no implementation" "$(calls dood-a)$(calls dood-b)$(calls implementer)" 110
+      check "$scenario: preflight left disk untouched" "$(<"$tmp/proj/left.txt")" seed
+      has "$scenario: missing approval blocks" "$out" 'Blocked before implementation' ;;
+    scope|ask|fail|stale)
+      check "$scenario: no retry or dependent" "$(calls implementer)" 1
+      check "$scenario: read-only input intact" "$(<"$tmp/proj/shared.txt")" fixed
+      has "$scenario: reports blocked work" "$out" 'Blocked: .*report'
+      case "$caseName" in
+        scope) has 'plan: cannot edit context' "$out" 'out-of-scope' ;;
+        ask) has 'plan: clarification escalated' "$out" 'Which encoding' ;;
+        stale) check 'plan: concurrent edit left untouched' "$(<"$tmp/proj/left.txt")" 'concurrent edit'
+               has 'plan: stale proposal blocked' "$out" 'Changed during implementation' ;;
+        fail) has 'plan: failed check identifies partial write' "$out" 'left.txt.*check failed' ;;
+      esac ;;
+    integration)
+      has 'plan: failed integration escalated' "$out" 'Integration check failed'
+      check 'plan: no success review on failing integration' "$(calls dood-a)$(calls dood-b)" 11 ;;
+    objection|unapproved)
+      check "$scenario: actual work reviewed despite gate skip" "$(calls dood-a)$(calls dood-b)" 22
+      has "$scenario: completed tasks visible" "$out" 'Completed: left, report'
+      has "$scenario: missing combined approval blocks" "$out" 'Combined review blocked' ;;
+  esac
+  if [[ "$caseName" != ok && "$caseName" != reverse && "$caseName" != reader && "$caseName" != large ]]; then
+    lacks "$scenario: no false success" "$out" 'Combined review passed'
+  fi
+done
+rm -f "$tmp/proj/"{left,shared,alias,right,other,report}.txt "$tmp/proj/"item*.txt
+if [[ ${1:-} == handoff ]]; then
+  echo "$n checks, $fail failed"
+  exit $((fail > 0))
+fi
 
 run issues off "is the port right?"
 check "1 off: draft delivered" "$out" "DRAFT the server listens on port 9090"
@@ -209,8 +320,58 @@ check "15 suggest without UI: mode stays off" "$(calls dood-a)" 0
 
 run issues cmd "/doods on" "is the port right?"
 check "16 /doods on: that session reviews" "$(stamp)" revised
+check 'questions do not invoke the implementer' "$(calls implementer)" 0
 run issues cmd2 "is the port right?"
 check "16 a new session does not" "$(stamp)$(calls dood-a)" none0
+
+run issues-nosandbox blocked-shell '/doods on' 'Check the port.'
+has 'no sandbox: reviewer shell absent' "$(jq -r 'select(.bash) | .bash' "$FAUX_LOG")" 'Tool bash not found'
+check 'no sandbox: no unrestricted shell writes' "$(test -e "$tmp/proj/pwned.txt" && echo wrote || echo blocked)" blocked
+echo seed > "$tmp/proj/left.txt"
+echo fixed > "$tmp/proj/shared.txt"
+run plan-nosandbox blocked-plan '/doods on' 'Implement this handoff.'
+has 'no sandbox: handoff blocked' "$out" 'No sandbox for handoff verification'
+check 'no sandbox: implementer not called for handoff' "$(calls implementer)" 0
+rm -f "$tmp/proj/left.txt" "$tmp/proj/shared.txt"
+echo 'export const port = 9090;' > "$tmp/proj/port.js"
+run build-nosandbox manual '/doods on' 'Set port to 8080.'
+has 'no sandbox: single contract requires manual check' "$out" 'check not run. Verify manually:'
+
+ln -s port.js "$tmp/proj/link.js"
+for scenario in build-ok build-scratch build-scope build-veto build-ask build-fail build-link build-issues; do
+  echo 'export const port = 9090;' > "$tmp/proj/port.js"
+  run "$scenario" "$scenario" '/doods' 'Change port to 8080.'
+  case "$scenario" in
+    build-ok)
+      check 'build: primary cannot write directly' "$(test -f "$tmp/proj/early.txt" && echo wrote || echo blocked)" blocked
+      check 'build: both reviewers before implementer' "$(jq -rs '[.[] | select(.child=="1" or .model=="implementer") | .model] | [ (.[0:2]|sort), .[2:] ]' -c "$FAUX_LOG")" '[["dood-a","dood-b"],["implementer"]]'
+      check 'build: applied reviewed edit' "$(<"$tmp/proj/port.js")" 'export const port = 8080;'
+      has 'build: verification passed' "$out" 'check passed' ;;
+    build-scratch)
+      has 'sandbox: verification can write isolated temp and cache, not project' "$out" 'check passed'
+      for var in scratch cache; do
+        dir=$(grep "^$var=/" <<<"$out" | cut -d= -f2-)
+        check "sandbox: $var directory cleaned up" "$(test -n "$dir" && ! test -e "$dir" && echo removed)" removed
+      done
+      check 'sandbox: verification left no project file' "$(test -e "$tmp/proj/check-leak" && echo leak || echo clean)" clean ;;
+    build-fail) has 'build: no false green' "$out" 'check failed' ;;
+    *) check "$scenario: no edits" "$(<"$tmp/proj/port.js")" 'export const port = 9090;'
+       case "$scenario" in
+         build-link) has 'build: reject symlink' "$out" 'Not a canonical path' ;;
+         build-issues) check 'build: objection blocks implementer' "$(calls implementer)" 0
+                       has 'build: objection returned to primary' "$out" 'Review required' ;;
+         build-veto) check 'build: malformed verdict blocks implementation' "$(calls implementer)" 0 ;;
+         build-scope) check 'build: no stray file' "$(test -f "$tmp/proj/oops.js" && echo wrote || echo blocked)" blocked ;;
+         build-ask) has 'build: ambiguity escalated' "$out" 'Which port' ;;
+       esac ;;
+  esac
+done
+
+run build-ok explicit '/doods on' 'Change port to 8080.'
+check 'explicit on delegates too' "$(calls implementer)" 1
+run build-ok disabled '/doods on' '/doods off' 'Change port to 8080.'
+check 'off restores direct writes' "$(<"$tmp/proj/early.txt")" oops
+check 'off removes delegation' "$(calls implementer)" 0
 
 if command -v tmux >/dev/null; then
   tui() { # tui <scenario> <session name>
@@ -262,6 +423,16 @@ if command -v tmux >/dev/null; then
   tmux -S "$tmp/tmux.sock" kill-server 2>/dev/null
 else
   echo "skip 17-20: tmux not installed"
+fi
+
+if [[ ${DOODS_LIVE_FIREWORKS:-0} == 1 ]]; then
+  cp "$source_agent/models-store.json" "$agent/models-store.json"
+  jq 'del(.implementer) | .timeoutSeconds = 60' "$agent/doods.json" > "$tmp/live.json"
+  mv "$tmp/live.json" "$agent/doods.json"
+  echo 'export const port = 9090;' > "$tmp/proj/port.js"
+  run build-live fireworkslive '/doods on' 'Change port to 8080.'
+  has 'live Fireworks: approved edit verified' "$out" 'check passed'
+  check 'live Fireworks: exact file' "$(<"$tmp/proj/port.js")" 'export const port = 8080;'
 fi
 
 echo "$n checks, $fail failed"

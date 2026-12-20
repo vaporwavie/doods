@@ -52,9 +52,64 @@ Run `pi --list-models` and check `/doods status` in Pi. The bundled roster uses 
 
 ## Use
 
-- `/doods on` enables review for this session. Assistant text stops streaming while Pi holds the draft. Press **Esc** during review to skip it.
-- `/doods status` shows reviewers and shell availability. Check the review result: if both reviewers fail, you get the unreviewed draft. If only one responds, its findings can still trigger revision.
+- `/doods` toggles the session. `/doods on` enables answer review and automatic coding delegation. Assistant text stops streaming while Pi holds the draft. Press **Esc** during answer review to skip it. Cancelling an implementation cannot grant approval.
+- `/doods status` shows reviewers and shell availability. For questions, if both reviewers fail, you get the unreviewed draft. If only one responds, its findings can still trigger revision.
 - `/doods off` disables review. Pi can suggest enabling it once per session via a confirmation prompt.
+
+## Delegated implementation
+
+With Doods on, questions follow the usual answer review. For ordinary coding tasks, Pi delegates a single contract. Only enable this in trusted projects.
+
+```text
+Primary inspects → submits contract + writable paths + check
+  ├─ Either reviewer objects or fails → stop; primary resolves and resubmits
+  └─ Both explicitly approve → DeepSeek proposes edits or asks a question
+       └─ Pi validates and applies edits → runs check → primary inspects results
+```
+
+The primary has read-only tools and `doods_implement` while Doods is on. `/doods off` restores direct tools. Contract review always runs, independent of the final-answer gate. A different model can be configured with `"implementer": "provider/model-id"` in `doods.json`. The default is `fireworks/accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast` at low effort. Check Fireworks authentication before use.
+
+The implementer gets the contract, check and **full contents of every named file** without the session or any tools. Keep secrets out. Each contract can name up to 32 writable relative paths to UTF-8 files of at most 512,000 bytes each. Edits and new files are supported. Doods rejects traversal, symlinks, hard links and ambiguous paths. Writes are sequential. A later error or failed check can leave changes to inspect.
+
+### Shell sandbox
+
+Reviewer shells and verification use the same filesystem policy. Check `/doods status` for shell availability. Doods probes the sandbox at runtime, not just whether its binary exists.
+
+- **macOS:** `/usr/bin/sandbox-exec`.
+- **Linux:** `/usr/bin/bwrap` (Bubblewrap) with user namespaces enabled and support for `--disable-userns`. Install the `bubblewrap` package if needed. Some container and distribution policies restrict user namespaces.
+
+The project stays read-only to shell commands. Each verification gets disposable `TMPDIR`, `TMP`, `TEMP`, `XDG_CACHE_HOME` and `npm_config_cache` paths. Each reviewer invocation gets its own scratch space too. Use those paths rather than hardcoding `/tmp` or writing caches in the project. The network remains accessible.
+
+If the probe fails, reviewers have no shell. Single contracts can still apply edits but report the check for manual execution. Handoffs stop before implementation. Doods never retries a failed sandbox command outside the sandbox.
+
+### Resolved handoffs
+
+Give Pi the handoff in the same session with Doods on. When the behavior and decisions are settled, the primary checks them against the repository and treats them as constraints. It submits one manifest through `doods_implement`. A concrete contradiction or missing decision goes back to you.
+
+```diff
+ A request arrives with Doods on
+ ├─ Question → review the draft as usual
+ ├─ Ordinary change → approve one contract → delegate → check → primary inspects
+-└─ Multi-task handoff → repeat the single-contract path for each task
++└─ Resolved handoff → validate paths, task IDs and dependencies
++   ├─ Invalid manifest → report the blocker before edits
++   └─ Both reviewers independently inspect the whole plan once
++      ├─ Objection or missing approval → stop before edits
++      └─ Both approve → run ready tasks in dependency order
++         ├─ Up to two disjoint proposals → apply and check each in order
++         ├─ Question or failure → stop and report completed and blocked work
++         └─ All tasks pass → run the integrated check
++            ├─ Failure → report partial work
++            └─ Both reviewers inspect the combined patch and check results
++               ├─ Objection or missing approval → report the blocker
++               └─ Both approve → primary inspects and reports the result
+```
+
+The internal manifest has a shared `plan`, a `tasks` array and one integrated `check`. Each task carries a unique `id`, a self-contained `contract`, writable `files`, its own `check` and optional `dependsOn` IDs and `context` paths. The runner adds the current contents of direct dependencies’ files to the task's read-only context unless the task also owns them. Up to 32 extra context paths can be named per task. Two tasks may share read-only inputs. A writer runs separately from any other reader or writer of that path.
+
+Handoffs require the check sandbox. Each task runs once at most. Failure stops further work, including dependents. Inspect any partial writes before continuing. The final pair reviews the actual changes since the handoff began, including new files, against the approved specification and verification results. Both approvals are mandatory even when the answer gate would skip review. The handoff result takes the place of another draft review that turn.
+
+Run `npm test` with simulated models. To also exercise the real default implementer on a disposable file, use `DOODS_LIVE_FIREWORKS=1 npm test` with `FIREWORKS_API_KEY` set and Pi's model catalog populated. The live test incurs API charges.
 
 ## Privacy and cost
 
@@ -65,3 +120,5 @@ Reviewers run as child Pi processes with MCP and skills disabled. The filesystem
 ## Test
 
 Run `npm test` with Pi, Bash and jq. For full coverage use tmux and a working shell sandbox on macOS or Linux. Tests install the local package into a temporary Pi profile and use scripted models by default.
+
+Run `npm test -- handoff` for just the handoff cases. `DOODS_TEST_STUB_CHECKS=1 npm test -- handoff` substitutes scripted check results after the sandbox probe. It does not test shell enforcement or bypass the probe.
