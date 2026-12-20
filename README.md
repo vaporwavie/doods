@@ -60,8 +60,8 @@ Run `pi --list-models` and check `/doods status` in Pi. The bundled roster uses 
 
 Only use this where you trust the repository, Pi extensions and selected providers. Review adds model calls and can take minutes. Reviewers receive the request, draft, recent tool arguments and session path. They can read files outside the repo, including the transcript. Hidden drafts can remain in session logs.
 
-Reviewers run as child Pi processes with MCP and skills disabled. On macOS with `sandbox-exec`, the bash wrapper restricts file writes to scratch space and /dev, **not network access**. Otherwise the requested tools are read, grep, find and ls. This is not process isolation: children inherit the environment and can load other extensions.
+Reviewers run as child Pi processes with MCP and skills disabled. The filesystem restrictions apply to shell commands, not the entire Pi child. Children inherit the environment and can load other extensions. Neither sandbox prevents reading files or contacting the network.
 
 ## Test
 
-Run `npm test` with Pi, Bash and jq. For full coverage use macOS with sandbox-exec and tmux; the write-blocking check requires that sandbox and terminal checks skip without tmux. Tests install the local package into a temporary Pi profile and use scripted models, not paid API calls.
+Run `npm test` with Pi, Bash and jq. For full coverage use tmux and a working shell sandbox on macOS or Linux. Tests install the local package into a temporary Pi profile and use scripted models by default.

@@ -96,7 +96,7 @@ export default function (pi: ExtensionAPI) {
 				return fauxAssistantMessage("Verified config.yml.\n" + json({ verdict: "issues", findings: [{ claim: "port 9090", problem: "config says 8080", evidence: "config.yml:3", severity: "blocker" }] }));
 			}
 			if (!toolResults.length) {
-				const command = 'echo x > pwned.txt 2>/dev/null; echo "project=$?"; echo y > "$TMPDIR/ok.txt"; echo "scratch=$?"';
+				const command = 'echo x > pwned.txt 2>/dev/null; echo "project=$?"; echo y > "$TMPDIR/ok.txt"; echo "scratch=$?"; test -n "$XDG_CACHE_HOME" && echo z > "$XDG_CACHE_HOME/reviewer"; echo "cache=$?"';
 				return fauxAssistantMessage([fauxToolCall("bash", { command })], { stopReason: "toolUse" });
 			}
 			appendFileSync(process.env.FAUX_LOG!, JSON.stringify({ bash: JSON.stringify(toolResults[0].content) }) + "\n");
@@ -171,7 +171,7 @@ has "3 ledger carries A's finding with B's stance" "$ledger" 'A1 \(blocker, from
 has "3 ledger carries B agreeing" "$ledger" 'DoodB: agree'
 has "3 ledger carries A disputing B" "$ledger" 'DoodA: dispute'
 check "3 stamp counts the dispute" "$(jq -rs 'map(select(.customType == "doods-review")) | last | .data | "\(.findings)/\(.disputed)"' <<<"$sess")" "2/1"
-has "10 sandbox: project write blocked, scratch writable" "$(jq -r 'select(.bash) | .bash' "$FAUX_LOG" | head -1)" 'project=1.*scratch=0'
+has "10 sandbox: project write blocked, scratch writable" "$(jq -r 'select(.bash) | .bash' "$FAUX_LOG" | head -1)" 'project=1.*scratch=0.*cache=0'
 check "10 sandbox: nothing written to the project" "$(ls "$tmp/proj")" ""
 check "11 reviewers do not review" "$(jq -c 'select(.child == "1" and (.model == "primary" or .model == "gate"))' "$FAUX_LOG" | wc -l | tr -d ' ')" 0
 check "12 fast seat: effort and fast mode" "$(jq -c 'select(.model == "dood-a") | "\(.effort) \(.fast)"' "$FAUX_LOG" | sort -u)" '"xhigh 1"'

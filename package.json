@@ -4,7 +4,7 @@
   "description": "Two reviewers fact-check Pi's draft answer before you see it.",
   "license": "MIT",
   "keywords": ["pi-package"],
-  "files": ["pi/extensions/doods.ts"],
+  "files": ["pi/extensions/doods.ts", "pi/extensions/lib/sandbox.ts"],
   "pi": { "extensions": ["./pi/extensions/doods.ts"] },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

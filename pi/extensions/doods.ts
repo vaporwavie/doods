@@ -12,6 +12,7 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { matchesKey, Text, truncateToWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui';
 import { Type } from 'typebox';
+import { canSandbox, createScratch, sandboxCommand } from './lib/sandbox';
 
 interface Seat {
   label: string;
@@ -100,7 +101,6 @@ const DEFAULTS: Config = {
 
 const STATE = 'doods-state';
 const REVIEW = 'doods-review';
-const SANDBOX = '/usr/bin/sandbox-exec';
 const commandArgs = ['on', 'off', 'status'];
 
 const SUGGEST_GUIDE = [
@@ -114,10 +114,6 @@ const COLLECTIVE_VOICE =
 
 const ACTIVE_GUIDE =
   'Doods mode is on. Your final message of each turn is fact-checked by two other models against the repository before the user sees it, and you get one revision. State claims precisely and say how you know each one (path, command, output), including what you did not verify.\n' + COLLECTIVE_VOICE;
-
-function shellQuote(text: string): string {
-  return `'${text.replaceAll("'", `'\\''`)}'`;
-}
 
 function clip(text: string, max: number): string {
   if (text.length <= max) return text;
@@ -539,13 +535,12 @@ function stampLine(stamp: Stamp): string {
 }
 
 function registerReviewer(pi: ExtensionAPI) {
-  const { DOODS_SANDBOX_PROFILE: profile, DOODS_SCRATCH: scratch } = process.env;
-  if (!profile || !scratch) return;
+  const { DOODS_SCRATCH: scratch = '' } = process.env;
   pi.registerTool(createBashToolDefinition(process.cwd(), {
     spawnHook: ({ command, cwd, env }) => ({
-      command: `exec ${SANDBOX} -f ${shellQuote(profile)} /bin/bash -c ${shellQuote(command)}`,
+      command: sandboxCommand(command, scratch),
       cwd,
-      env: { ...env, TMPDIR: scratch, GIT_OPTIONAL_LOCKS: '0' },
+      env,
     }),
   }));
 }
@@ -637,10 +632,6 @@ export default function (pi: ExtensionAPI) {
     });
     const guard = canSandbox() ? 'read + sandboxed bash' : 'read only (no sandbox on this platform)';
     return `Doods mode: ${enabled ? 'on' : 'off'} · ${seats.join(' + ') || 'no reviewers available'} · ${guard}`;
-  }
-
-  function canSandbox(): boolean {
-    return process.platform === 'darwin' && existsSync(SANDBOX);
   }
 
   function runDood(options: {
@@ -772,7 +763,7 @@ export default function (pi: ExtensionAPI) {
     const draft = textOf(entries[draftIndex].sourceEntry.message);
     const { provider = '?', id = '?' } = ctx.model ?? {};
     const bash = canSandbox()
-      ? 'bash is sandboxed: writes outside $TMPDIR fail.'
+      ? 'bash is sandboxed: the project is read-only. Write temporary files under $TMPDIR and caches under $XDG_CACHE_HOME.'
       : 'You have no shell here, only read, grep, find and ls.';
     const text = [
       '# Fact-check brief',
@@ -818,14 +809,6 @@ export default function (pi: ExtensionAPI) {
 
   async function review(ctx: ExtensionContext, doods: Seat[], briefs: string[], signal: AbortSignal) {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'doods-')));
-    const scratch = join(root, 'scratch');
-    const profile = join(root, 'readonly.sb');
-    mkdirSync(scratch);
-    writeFileSync(profile, [
-      '(version 1)', '(allow default)', '(deny file-write*)',
-      `(allow file-write* (subpath "/dev") (subpath "${scratch}"))`,
-    ].join('\n'));
-    const env = { ...process.env, DOODS_CHILD: '1', DOODS_SANDBOX_PROFILE: profile, DOODS_SCRATCH: scratch };
     const startedAt = Date.now();
     const progress = doods.map(() => createProgress(startedAt));
     let round = 1;
@@ -893,7 +876,7 @@ export default function (pi: ExtensionAPI) {
         ask,
         resume,
         cwd: ctx.cwd,
-        env,
+        env: { ...process.env, DOODS_CHILD: '1', DOODS_SCRATCH: createScratch(root) },
         signal,
         onEvent: event => {
           const milestone = applyDoodEvent(progress[index], event, ctx.cwd);
