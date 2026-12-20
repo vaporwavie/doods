@@ -33,8 +33,11 @@ PI_CODING_AGENT_DIR="$agent" PI_OFFLINE=1 pi install "$package" || exit 1
 cat > "$agent/doods.json" <<'JSON'
 {
   "roster": [
+    { "label": "Primary", "model": "faux/primary", "effort": "high", "providers": ["faux"] },
+    { "label": "Alias", "model": "alias/primary", "effort": "high", "providers": ["alias", "faux"] },
     { "label": "DoodA", "model": "faux/dood-a", "effort": "xhigh", "providers": ["lab-a"], "fast": true },
-    { "label": "DoodB", "model": "faux/dood-b", "effort": "high", "providers": ["lab-b"] }
+    { "label": "DuplicateLab", "model": "faux/extra", "effort": "high", "providers": ["lab-a"] },
+    { "label": "DoodB", "model": "faux/dood-b", "effort": "high", "providers": ["faux", "lab-b"] }
   ],
   "gate": ["faux/gate"],
   "timeoutSeconds": 6
@@ -48,7 +51,7 @@ import { fauxAssistantMessage, fauxProvider, fauxText, fauxThinking, fauxToolCal
 const json = (value: unknown) => "```json\n" + JSON.stringify(value) + "\n```";
 
 export default function (pi: ExtensionAPI) {
-	const ids = ["primary", "dood-a", "dood-b", "gate"];
+	const ids = ["primary", "dood-a", "dood-b", "extra", "gate"];
 	const faux = fauxProvider({ provider: "faux", tokensPerSecond: Number(process.env.FAUX_TPS) || undefined, models: ids.map((id) => ({ id, reasoning: true })) });
 	const scenario = process.env.SCENARIO ?? "";
 	const step = async (context: any, _options: any, _state: any, model: any) => {
@@ -160,6 +163,7 @@ check "3 issues: revised answer delivered" "$out" "REVISED the server listens on
 check "3 issues: stamp" "$(stamp)" revised
 check "3 issues: blind round then cross round, per reviewer" "$(jq -c 'select(.model == "dood-b") | .round2' "$FAUX_LOG" | tr '\n' ' ')" "false true "
 check "4 no loop: two primary requests" "$(calls primary)" 2
+check "reviewers: distinct labs, primary lab allowed" "$(jq -rs '[.[] | select(.child == "1") | .model] | unique | join(",")' "$FAUX_LOG")" "dood-a,dood-b"
 check "4 no loop: one gate request" "$(calls gate)" 1
 ledger=$(jq -rs 'map(select(.type == "custom_message" and .customType == "doods-ledger")) | last | .content' <<<"$sess")
 has "revision repeats collective voice instruction" "$ledger" 'first-person plural'

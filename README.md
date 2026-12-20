@@ -32,7 +32,7 @@ From a clone, use `pi install "$PWD"` instead. Don't install twice or combine wi
 
 ## Pick reviewers
 
-Run `pi --list-models` and check `/doods status` in Pi. The bundled roster assumes Claude Code, OpenAI Codex and Google AI Ultra. If reviewers show as unavailable, configure your own **before enabling review**. Put this example in `~/.pi/agent/doods.json`, replace the model IDs with authenticated ones and restart Pi:
+Run `pi --list-models` and check `/doods status` in Pi. The bundled roster uses OpenAI Codex and Google AI Ultra. Astra gets Neon + Sol; Neon gets Astra + Carbon. Other primaries get Astra + Neon. The default gate tries Luna, then Helium. If reviewers show as unavailable, configure your own **before enabling review**. Put this example in `~/.pi/agent/doods.json`, replace the model IDs with authenticated ones and restart Pi:
 
 ```json
 {
@@ -46,7 +46,7 @@ Run `pi --list-models` and check `/doods status` in Pi. The bundled roster assum
 }
 ```
 
-- Pi skips the exact primary model and seats whose `providers` include the primary provider. Group aliases from the same lab there. The first two remaining seats get the job, even if unavailable.
+- Pi skips the primary model, including the same model ID under a listed provider alias. It takes the first remaining seat and the next whose `providers` do not overlap, even if unavailable. List all provider aliases for each lab consistently. A different model from the primary’s lab can review.
 - An empty `gate` reviews every eligible draft. To skip trivial replies, set it to a list of model IDs like `["provider-a/model-a"]`. The first available gate gets the request and draft excerpts. Gate errors default to review.
 - Timeout is per reviewer invocation. Optional `fast: true` sets `PI_FAST_MODE_FORCE=1`; it only has an effect with separate support for that variable.
 

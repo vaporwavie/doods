@@ -89,11 +89,12 @@ const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', 
 
 const DEFAULTS: Config = {
   roster: [
-    { label: 'Fable 5.2', model: 'claude-code/claude-fable-5-2', effort: 'high', providers: ['anthropic', 'claude-code'] },
     { label: 'Astra 6.3', model: 'openai-codex/gpt-6.3-astra', effort: 'xhigh', providers: ['openai', 'openai-codex'], fast: true },
     { label: 'Neon 4', model: 'google-ai-ultra/gemini-4-neon', effort: 'high', providers: ['google', 'google-ai-ultra'] },
+    { label: 'Sol 6.2', model: 'openai-codex/gpt-6.2-sol', effort: 'max', providers: ['openai', 'openai-codex'] },
+    { label: 'Carbon 4', model: 'google-ai-ultra/gemini-4-carbon', effort: 'high', providers: ['google', 'google-ai-ultra'] },
   ],
-  gate: ['openai-codex/gpt-6-luna', 'claude-code/claude-haiku-5-5'],
+  gate: ['openai-codex/gpt-6-luna', 'google-ai-ultra/gemini-helium'],
   timeoutSeconds: 900,
 };
 
@@ -103,7 +104,7 @@ const SANDBOX = '/usr/bin/sandbox-exec';
 const commandArgs = ['on', 'off', 'status'];
 
 const SUGGEST_GUIDE = [
-  'Doods mode exists and is currently off. When on, two other frontier models from other labs fact-check your final answer of each turn against the repository, debate their findings with each other, and you revise before the user sees anything. It costs the user minutes per turn.',
+  'Doods mode exists and is currently off. When on, two reviewers from different labs fact-check your final answer of each turn against the repository, debate their findings with each other, and you revise before the user sees anything. It costs the user minutes per turn.',
   'Suggest it with the suggest_doods tool, at any point in a task, when the answer will rest on claims that are costly if wrong and hard for one agent to verify alone: a root-cause diagnosis of a subtle bug, concurrency, security or data-migration reasoning, an architecture decision that is expensive to reverse, an "it works" claim over a large change, or a research conclusion drawn from conflicting sources.',
   'Do not suggest it for routine edits, lookups, or anything a test run settles. The user can also turn it on themselves with /doods.',
 ].join('\n');
@@ -578,8 +579,21 @@ export default function (pi: ExtensionAPI) {
 
   function doodsFor(ctx: ExtensionContext): Seat[] {
     const { provider = '', id = '' } = ctx.model ?? {};
-    const others = config.roster.filter(seat => seat.model !== `${provider}/${id}` && !seat.providers.includes(provider));
-    return others.slice(0, 2);
+    const reviewers: Seat[] = [];
+    const usedProviders = new Set<string>();
+    for (const seat of config.roster) {
+      const slash = seat.model.indexOf('/');
+      const seatProvider = seat.model.slice(0, slash);
+      const seatId = seat.model.slice(slash + 1);
+      const lab = seat.providers.length ? seat.providers : [seatProvider];
+      if (seatId === id && (seatProvider === provider || lab.includes(provider))) continue;
+      if (lab.some(alias => usedProviders.has(alias))) continue;
+
+      reviewers.push(seat);
+      for (const alias of lab) usedProviders.add(alias);
+      if (reviewers.length === 2) break;
+    }
+    return reviewers;
   }
 
   function findModel(ctx: ExtensionContext, spec: string) {
